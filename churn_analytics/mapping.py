@@ -58,8 +58,9 @@ def validate_column_mapping(raw_df: pd.DataFrame, column_mapping: dict) -> list:
     for field in DATE_FIELDS:
         col = column_mapping.get(field)
         if col and col != "-- none --" and col in raw_df.columns:
-            raw_values = raw_df[col].astype(str).str.strip()
-            non_blank = raw_values[~raw_values.isin(["", "nan", "none", "null", "NaT"])]
+            raw_series = raw_df[col]
+            non_blank = raw_series[~raw_series.isna()]
+            non_blank = non_blank[non_blank.astype(str).str.strip() != ""]
             if len(non_blank) == 0:
                 continue
             parsed = pd.to_datetime(non_blank, errors="coerce")
