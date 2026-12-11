@@ -1,0 +1,55 @@
+{
+  "object": "list",
+  "url": "/v1/subscriptions",
+  "has_more": true,
+  "data": [
+    {
+      "id": "sub_active001",
+      "object": "subscription",
+      "customer": "cus_active001",
+      "status": "active",
+      "start_date": 1700000000,
+      "created": 1700000000,
+      "canceled_at": null,
+      "pause_collection": null,
+      "items": {
+        "object": "list",
+        "data": [
+          {
+            "id": "si_001",
+            "price": {
+              "id": "price_monthly",
+              "nickname": "Monthly",
+              "lookup_key": "monthly_plan"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "sub_paused001",
+      "object": "subscription",
+      "customer": "cus_paused001",
+      "status": "active",
+      "start_date": 1700100000,
+      "created": 1700100000,
+      "canceled_at": null,
+      "pause_collection": {
+        "behavior": "void"
+      },
+      "items": {
+        "object": "list",
+        "data": [
+          {
+            "id": "si_002",
+            "price": {
+              "id": "price_annual",
+              "nickname": "Annual",
+              "lookup_key": "annual_plan"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

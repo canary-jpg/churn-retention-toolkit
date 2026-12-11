@@ -1,0 +1,30 @@
+{
+  "object": "list",
+  "url": "/v1/subscriptions",
+  "has_more": false,
+  "data": [
+    {
+      "id": "sub_canceled001",
+      "object": "subscription",
+      "customer": "cus_canceled001",
+      "status": "canceled",
+      "start_date": 1698000000,
+      "created": 1698000000,
+      "canceled_at": 1702000000,
+      "pause_collection": null,
+      "items": {
+        "object": "list",
+        "data": [
+          {
+            "id": "si_003",
+            "price": {
+              "id": "price_monthly",
+              "nickname": "Monthly",
+              "lookup_key": "monthly_plan"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

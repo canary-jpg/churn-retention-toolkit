@@ -15,6 +15,8 @@ from churn_analytics.cohorts import blended_retention_curve, compute_cohort_rete
 from churn_analytics.mapping import apply_mapping, guess_column_mapping, validate_column_mapping
 from churn_analytics.risk_scoring import compute_risk_score
 from churn_analytics.schema import OPTIONAL_FIELDS, REQUIRED_FIELDS, CANONICAL_STATUSES
+from integrations.base import IntegrationAuthError, IntegrationError, IntegrationRateLimitError
+from integrations.stripe_source import fetch_subscribers as fetch_stripe_subscribers
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
@@ -27,6 +29,7 @@ for key, default in [
     ("column_mapping", {}),
     ("status_mapping", {}),
     ("mapping_confirmed", False),
+    ("data_source", None),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -46,7 +49,8 @@ def render_sidebar():
     st.sidebar.title("📉 Churn & Retention Analyzer")
     st.sidebar.caption(
         "Built for DTC health & wellness subscription businesses -- "
-        "upload a CSV export, get cohort retention and a ranked at-risk list in minutes."
+        "upload a CSV or connect Stripe, and get cohort retention and a ranked "
+        "at-risk list in minutes."
     )
     with st.sidebar.expander("How is churn risk calculated?"):
         st.markdown(
@@ -69,40 +73,106 @@ verify and act on.
         st.session_state["column_mapping"] = {}
         st.session_state["status_mapping"] = {}
         st.session_state["mapping_confirmed"] = False
+        st.session_state["data_source"] = None
+        st.session_state.pop("stripe_api_key_input", None)
         st.rerun()
 
 
 def render_upload():
-    st.header("1. Upload your data")
+    st.header("1. Connect your data")
     st.write(
-        "Upload a CSV of your subscribers (one row per user, with signup date, last-activity date, "
-        "and subscription status). Optionally upload a usage-events CSV too -- it sharpens the "
-        "churn-risk score by detecting usage trends, not just inactivity."
+        "Bring in your subscriber data to get started: use the demo dataset, upload a CSV "
+        "export, or connect a live data source directly."
     )
 
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("✨ Use demo dataset (DTC wellness app)", type="primary"):
+    source = st.radio(
+        "Data source",
+        ["✨ Demo dataset", "📄 Upload CSV", "🔌 Connect a live source"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+
+    if source == "✨ Demo dataset":
+        if st.button("Load demo dataset (DTC wellness app)", type="primary"):
             st.session_state["raw_df"] = pd.read_csv(os.path.join(DATA_DIR, "demo_subscribers.csv"))
             st.session_state["events_df"] = pd.read_csv(os.path.join(DATA_DIR, "demo_events.csv"))
             st.session_state["column_mapping"] = guess_column_mapping(list(st.session_state["raw_df"].columns))
+            st.session_state["data_source"] = "demo"
             st.rerun()
 
-    with col2:
+    elif source == "📄 Upload CSV":
+        st.write(
+            "Upload a CSV of your subscribers (one row per user, with signup date, "
+            "last-activity date, and subscription status). Optionally upload a usage-events "
+            "CSV too -- it sharpens the churn-risk score by detecting usage trends, not just "
+            "inactivity."
+        )
         uploaded = st.file_uploader("Subscriber CSV", type=["csv"])
         if uploaded is not None:
             st.session_state["raw_df"] = pd.read_csv(uploaded)
             st.session_state["column_mapping"] = guess_column_mapping(list(st.session_state["raw_df"].columns))
+            st.session_state["data_source"] = "csv"
             st.rerun()
 
-    events_uploaded = st.file_uploader("Usage events CSV (optional)", type=["csv"], key="events_uploader")
-    if events_uploaded is not None:
-        st.session_state["events_df"] = pd.read_csv(events_uploaded)
+        events_uploaded = st.file_uploader("Usage events CSV (optional)", type=["csv"], key="events_uploader")
+        if events_uploaded is not None:
+            st.session_state["events_df"] = pd.read_csv(events_uploaded)
 
-    if st.session_state["raw_df"] is not None:
-        st.subheader("Preview")
-        st.dataframe(st.session_state["raw_df"].head(10), use_container_width=True)
-        st.caption(f"{len(st.session_state['raw_df'])} rows, {len(st.session_state['raw_df'].columns)} columns")
+        if st.session_state["raw_df"] is not None:
+            st.subheader("Preview")
+            st.dataframe(st.session_state["raw_df"].head(10), use_container_width=True)
+            st.caption(f"{len(st.session_state['raw_df'])} rows, {len(st.session_state['raw_df'].columns)} columns")
+
+    else:
+        render_connect()
+
+
+def render_connect():
+    st.subheader("🔌 Connect Stripe")
+    st.caption(
+        "Pulls your subscription roster directly from Stripe -- no CSV export needed. "
+        "We recommend creating a **restricted, read-only** API key "
+        "(Stripe Dashboard → Developers → API keys → Create restricted key, scoped to "
+        "read-only access on Subscriptions) rather than a full secret key. "
+        "Your key is used only for this request and is never stored, logged, or written to disk."
+    )
+    api_key = st.text_input("Stripe API key", type="password", key="stripe_api_key_input")
+
+    if st.button("Fetch from Stripe", type="primary", disabled=not api_key):
+        with st.spinner("Fetching subscriptions from Stripe..."):
+            try:
+                df = fetch_stripe_subscribers(api_key)
+            except IntegrationAuthError:
+                st.error("Authentication failed -- double check your Stripe API key.")
+                return
+            except IntegrationRateLimitError:
+                st.error("Stripe rate-limited this request. Wait a minute and try again.")
+                return
+            except IntegrationError as e:
+                st.error(f"Could not fetch data from Stripe: {e}")
+                return
+
+        if df.empty:
+            st.warning("No subscriptions were found for this account.")
+            return
+
+        if df.attrs.get("hit_page_cap"):
+            st.warning(
+                f"Fetched the first {len(df)} subscriptions -- there may be more that weren't "
+                "retrieved. Results below may be incomplete."
+            )
+
+        st.session_state["clean_df"] = df
+        st.session_state["events_df"] = None
+        st.session_state["mapping_confirmed"] = True
+        st.session_state["data_source"] = "stripe"
+        st.rerun()
+
+    st.caption(
+        "Note: Stripe alone has no concept of product-usage recency, so the usage-trend "
+        "signal in the churn-risk score isn't available yet for Stripe-only data -- "
+        "connecting a usage-events source (coming soon) will sharpen it further."
+    )
 
 
 def render_mapping():
@@ -159,8 +229,14 @@ def render_mapping():
         st.rerun()
 
 
+_SOURCE_LABELS = {"demo": "demo dataset", "csv": "uploaded CSV", "stripe": "Stripe"}
+
+
 def render_dashboard():
     st.header("3. Dashboard")
+    source_label = _SOURCE_LABELS.get(st.session_state["data_source"])
+    if source_label:
+        st.caption(f"Data source: {source_label}")
     clean_df = st.session_state["clean_df"]
     events_df = st.session_state["events_df"]
 
@@ -218,9 +294,9 @@ def render_dashboard():
 
 render_sidebar()
 
-if st.session_state["raw_df"] is None:
-    render_upload()
-elif not st.session_state["mapping_confirmed"]:
+if st.session_state["mapping_confirmed"]:
+    render_dashboard()
+elif st.session_state["raw_df"] is not None:
     render_mapping()
 else:
-    render_dashboard()
+    render_upload()
