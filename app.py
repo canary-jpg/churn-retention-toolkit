@@ -4,6 +4,7 @@ Linear flow: Upload -> Column Mapping -> Dashboard.
 """
 
 import os
+from datetime import date, timedelta
 
 import pandas as pd
 import plotly.express as px
@@ -15,7 +16,14 @@ from churn_analytics.cohorts import blended_retention_curve, compute_cohort_rete
 from churn_analytics.mapping import apply_mapping, guess_column_mapping, validate_column_mapping
 from churn_analytics.risk_scoring import compute_risk_score
 from churn_analytics.schema import OPTIONAL_FIELDS, REQUIRED_FIELDS, CANONICAL_STATUSES
-from integrations.base import IntegrationAuthError, IntegrationError, IntegrationRateLimitError
+from integrations.base import (
+    IntegrationAuthError,
+    IntegrationError,
+    IntegrationRateLimitError,
+    compute_identity_overlap,
+    fetch_subscribers_from_events,
+)
+from integrations.mixpanel_source import fetch_events as fetch_mixpanel_events
 from integrations.stripe_source import fetch_subscribers as fetch_stripe_subscribers
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
@@ -30,6 +38,12 @@ for key, default in [
     ("status_mapping", {}),
     ("mapping_confirmed", False),
     ("data_source", None),
+    ("connect_roster_df", None),
+    ("connect_roster_source", None),
+    ("connect_events_df", None),
+    ("connect_events_source", None),
+    ("cancel_event_name", None),
+    ("identity_overlap", None),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -74,7 +88,21 @@ verify and act on.
         st.session_state["status_mapping"] = {}
         st.session_state["mapping_confirmed"] = False
         st.session_state["data_source"] = None
-        st.session_state.pop("stripe_api_key_input", None)
+        st.session_state["connect_roster_df"] = None
+        st.session_state["connect_roster_source"] = None
+        st.session_state["connect_events_df"] = None
+        st.session_state["connect_events_source"] = None
+        st.session_state["cancel_event_name"] = None
+        st.session_state["identity_overlap"] = None
+        for widget_key in (
+            "stripe_api_key_input",
+            "mixpanel_username_input",
+            "mixpanel_secret_input",
+            "mixpanel_project_id_input",
+            "mixpanel_date_range_input",
+            "cancel_event_choice",
+        ):
+            st.session_state.pop(widget_key, None)
         st.rerun()
 
 
@@ -128,9 +156,26 @@ def render_upload():
 
 
 def render_connect():
-    st.subheader("🔌 Connect Stripe")
+    st.subheader("🔌 Connect a live data source")
     st.caption(
-        "Pulls your subscription roster directly from Stripe -- no CSV export needed. "
+        "Connect a subscriber-roster source, a usage-events source, or both. If you only "
+        "connect an events source, we'll derive a best-effort subscriber roster from the "
+        "event history."
+    )
+
+    roster_tab, events_tab = st.tabs(["Subscriber roster", "Usage events"])
+    with roster_tab:
+        _render_stripe_form()
+    with events_tab:
+        _render_mixpanel_form()
+
+    st.divider()
+    _render_connect_status_and_continue()
+
+
+def _render_stripe_form():
+    st.markdown("**Stripe** -- subscription status, signup/cancel dates, plan.")
+    st.caption(
         "We recommend creating a **restricted, read-only** API key "
         "(Stripe Dashboard → Developers → API keys → Create restricted key, scoped to "
         "read-only access on Subscriptions) rather than a full secret key. "
@@ -138,7 +183,7 @@ def render_connect():
     )
     api_key = st.text_input("Stripe API key", type="password", key="stripe_api_key_input")
 
-    if st.button("Fetch from Stripe", type="primary", disabled=not api_key):
+    if st.button("Fetch from Stripe", disabled=not api_key, key="fetch_stripe_btn"):
         with st.spinner("Fetching subscriptions from Stripe..."):
             try:
                 df = fetch_stripe_subscribers(api_key)
@@ -162,17 +207,118 @@ def render_connect():
                 "retrieved. Results below may be incomplete."
             )
 
-        st.session_state["clean_df"] = df
-        st.session_state["events_df"] = None
-        st.session_state["mapping_confirmed"] = True
-        st.session_state["data_source"] = "stripe"
+        st.session_state["connect_roster_df"] = df
+        st.session_state["connect_roster_source"] = "Stripe"
         st.rerun()
+
+    if st.session_state["connect_roster_df"] is not None:
+        st.success(
+            f"✅ {len(st.session_state['connect_roster_df'])} subscribers fetched from "
+            f"{st.session_state['connect_roster_source']}."
+        )
 
     st.caption(
         "Note: Stripe alone has no concept of product-usage recency, so the usage-trend "
-        "signal in the churn-risk score isn't available yet for Stripe-only data -- "
-        "connecting a usage-events source (coming soon) will sharpen it further."
+        "signal in the churn-risk score isn't available unless you also connect a usage-events "
+        "source (the Usage events tab above)."
     )
+
+
+def _render_mixpanel_form():
+    st.markdown("**Mixpanel** -- usage events (sharpens the churn-risk usage-trend signal).")
+    st.caption(
+        "Authenticated via a Mixpanel service account (Project Settings → Service Accounts). "
+        "Your credentials are used only for this request and are never stored, logged, or "
+        "written to disk."
+    )
+    col1, col2 = st.columns(2)
+    with col1:
+        username = st.text_input("Service account username", key="mixpanel_username_input")
+        project_id = st.text_input("Project ID", key="mixpanel_project_id_input")
+    with col2:
+        secret = st.text_input("Service account secret", type="password", key="mixpanel_secret_input")
+
+    default_start = date.today() - timedelta(days=90)
+    date_range = st.date_input(
+        "Date range", value=(default_start, date.today()), key="mixpanel_date_range_input"
+    )
+
+    can_fetch = bool(username and secret and project_id and len(date_range) == 2)
+    if st.button("Fetch from Mixpanel", disabled=not can_fetch, key="fetch_mixpanel_btn"):
+        start_date, end_date = date_range
+        with st.spinner("Fetching events from Mixpanel..."):
+            try:
+                df = fetch_mixpanel_events(username, secret, project_id, start_date, end_date)
+            except IntegrationAuthError:
+                st.error("Authentication failed -- double check your Mixpanel credentials.")
+                return
+            except IntegrationRateLimitError:
+                st.error("Mixpanel rate-limited this request. Wait a minute and try again.")
+                return
+            except IntegrationError as e:
+                st.error(f"Could not fetch data from Mixpanel: {e}")
+                return
+
+        if df.empty:
+            st.warning("No events were found for this date range.")
+            return
+
+        st.session_state["connect_events_df"] = df
+        st.session_state["connect_events_source"] = "Mixpanel"
+        st.rerun()
+
+    if st.session_state["connect_events_df"] is not None:
+        st.success(
+            f"✅ {len(st.session_state['connect_events_df'])} events fetched from "
+            f"{st.session_state['connect_events_source']}."
+        )
+
+
+def _render_connect_status_and_continue():
+    roster_df = st.session_state["connect_roster_df"]
+    events_df = st.session_state["connect_events_df"]
+
+    if roster_df is None and events_df is None:
+        st.info("Connect at least one data source above to continue.")
+        return
+
+    if roster_df is None and events_df is not None:
+        st.subheader("Which event means a subscriber canceled?")
+        st.caption(
+            "Raw event data has no built-in idea of cancellation, so pick the event in your "
+            "own taxonomy that represents it (optional -- leave unset to treat everyone as active)."
+        )
+        no_cancel_option = "-- none / treat everyone as active --"
+        distinct_events = [no_cancel_option] + sorted(events_df["event_type"].dropna().unique().tolist())
+        choice = st.selectbox("Cancellation event", distinct_events, key="cancel_event_choice")
+        st.session_state["cancel_event_name"] = None if choice == no_cancel_option else choice
+
+    if roster_df is not None and events_df is not None:
+        overlap = compute_identity_overlap(roster_df, events_df)
+        st.session_state["identity_overlap"] = overlap
+        if overlap < 0.05:
+            st.warning(
+                f"Only {overlap:.0%} of your roster's user IDs were found in the events data. "
+                "Your roster and events sources likely use different identifiers for the same "
+                "people (e.g. a Stripe customer ID vs. a Mixpanel distinct_id) -- usage-trend "
+                "signals won't be meaningful until these line up."
+            )
+
+    if st.button("Continue to dashboard →", type="primary"):
+        if roster_df is not None:
+            final_roster = roster_df
+            source_label = "stripe_mixpanel" if events_df is not None else "stripe"
+        else:
+            final_roster = fetch_subscribers_from_events(
+                events_df, cancel_event_name=st.session_state.get("cancel_event_name")
+            )
+            source_label = "mixpanel"
+
+        st.session_state["clean_df"] = final_roster
+        st.session_state["events_df"] = events_df
+        st.session_state["mapping_confirmed"] = True
+        st.session_state["data_source"] = source_label
+        st.rerun()
 
 
 def render_mapping():
@@ -229,7 +375,13 @@ def render_mapping():
         st.rerun()
 
 
-_SOURCE_LABELS = {"demo": "demo dataset", "csv": "uploaded CSV", "stripe": "Stripe"}
+_SOURCE_LABELS = {
+    "demo": "demo dataset",
+    "csv": "uploaded CSV",
+    "stripe": "Stripe",
+    "mixpanel": "Mixpanel (roster derived from events)",
+    "stripe_mixpanel": "Stripe + Mixpanel",
+}
 
 
 def render_dashboard():
@@ -237,6 +389,15 @@ def render_dashboard():
     source_label = _SOURCE_LABELS.get(st.session_state["data_source"])
     if source_label:
         st.caption(f"Data source: {source_label}")
+
+    overlap = st.session_state.get("identity_overlap")
+    if overlap is not None and overlap < 0.05:
+        st.warning(
+            f"Only {overlap:.0%} of your roster's user IDs matched your events data -- "
+            "usage-trend risk signals may not be meaningful. Check that both sources use the "
+            "same subscriber identifier."
+        )
+
     clean_df = st.session_state["clean_df"]
     events_df = st.session_state["events_df"]
 

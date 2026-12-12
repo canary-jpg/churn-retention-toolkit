@@ -1,0 +1,7 @@
+{"event": "login", "properties": {"distinct_id": "user_1", "time": 1700000000}}
+{"event": "workout_logged", "properties": {"distinct_id": "user_1", "time": 1700100000}}
+{"event": "login", "properties": {"distinct_id": "user_2", "time": 1699900000}}
+{"event": "subscription_canceled", "properties": {"distinct_id": "user_2", "time": 1700200000}}
+this is not valid json
+{"event": "check_in", "properties": {"time": 1700300000}}
+{"event": "content_viewed", "properties": {"distinct_id": "user_3", "time": 1700050000}}

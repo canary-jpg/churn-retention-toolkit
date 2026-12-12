@@ -10,6 +10,7 @@ failed.
 
 import time
 
+import pandas as pd
 import requests
 
 
@@ -58,3 +59,73 @@ def request_with_retry(method, url, max_retries=3, backoff_seconds=1.0, **kwargs
             )
 
         return response
+
+
+ROSTER_COLUMNS = [
+    "user_id",
+    "signup_date",
+    "last_activity_date",
+    "subscription_status",
+    "cancel_date",
+    "plan_type",
+    "acquisition_channel",
+]
+
+
+def fetch_subscribers_from_events(events_df: pd.DataFrame, cancel_event_name: str = None) -> pd.DataFrame:
+    """Derives a best-effort subscriber roster purely from event history.
+
+    Used when only an events source (Mixpanel/Amplitude) is connected, with
+    no Stripe roster. There is no universal "cancellation" concept in raw
+    event data, so subscription_status is "canceled" only if the caller
+    supplies cancel_event_name and it appears in a user's event history --
+    otherwise every user is treated as "active". signup_date/last_activity_date
+    come from each user's first/last event.
+
+    Pure function -- no network call.
+    """
+    if events_df is None or events_df.empty:
+        return pd.DataFrame(columns=ROSTER_COLUMNS)
+
+    grouped = events_df.groupby("user_id")["event_date"].agg(["min", "max"])
+
+    cancel_dates = {}
+    if cancel_event_name:
+        cancel_events = events_df[events_df["event_type"] == cancel_event_name]
+        cancel_dates = cancel_events.groupby("user_id")["event_date"].min().to_dict()
+
+    rows = []
+    for user_id, (first_seen, last_seen) in grouped.iterrows():
+        canceled = user_id in cancel_dates
+        rows.append(
+            {
+                "user_id": user_id,
+                "signup_date": first_seen,
+                "last_activity_date": last_seen,
+                "subscription_status": "canceled" if canceled else "active",
+                "cancel_date": cancel_dates.get(user_id, pd.NaT),
+                "plan_type": None,
+                "acquisition_channel": None,
+            }
+        )
+    return pd.DataFrame(rows)[ROSTER_COLUMNS]
+
+
+def compute_identity_overlap(roster_df: pd.DataFrame, events_df: pd.DataFrame) -> float:
+    """Fraction of roster user_ids that appear at least once in events_df.
+
+    When a roster source (e.g. Stripe) and an events source (e.g. Mixpanel)
+    are both connected, their user_id values must already match for the
+    usage-trend risk signal to work -- this tool does no fuzzy identity
+    resolution. A low fraction here means the two systems are very likely
+    using different identifiers for the same people, and should surface a
+    visible warning rather than silently showing everyone as zero-activity.
+    Returns 1.0 when there's nothing meaningful to compare.
+    """
+    if roster_df is None or roster_df.empty or events_df is None or events_df.empty:
+        return 1.0
+    roster_ids = set(roster_df["user_id"].astype(str))
+    if not roster_ids:
+        return 1.0
+    event_ids = set(events_df["user_id"].astype(str))
+    return len(roster_ids & event_ids) / len(roster_ids)
