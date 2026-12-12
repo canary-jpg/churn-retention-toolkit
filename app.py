@@ -23,6 +23,7 @@ from integrations.base import (
     compute_identity_overlap,
     fetch_subscribers_from_events,
 )
+from integrations.amplitude_source import fetch_events as fetch_amplitude_events
 from integrations.mixpanel_source import fetch_events as fetch_mixpanel_events
 from integrations.stripe_source import fetch_subscribers as fetch_stripe_subscribers
 
@@ -100,6 +101,10 @@ verify and act on.
             "mixpanel_secret_input",
             "mixpanel_project_id_input",
             "mixpanel_date_range_input",
+            "amplitude_api_key_input",
+            "amplitude_secret_key_input",
+            "amplitude_date_range_input",
+            "events_provider_choice",
             "cancel_event_choice",
         ):
             st.session_state.pop(widget_key, None)
@@ -167,7 +172,13 @@ def render_connect():
     with roster_tab:
         _render_stripe_form()
     with events_tab:
-        _render_mixpanel_form()
+        provider = st.radio(
+            "Events provider", ["Mixpanel", "Amplitude"], horizontal=True, key="events_provider_choice"
+        )
+        if provider == "Mixpanel":
+            _render_mixpanel_form()
+        else:
+            _render_amplitude_form()
 
     st.divider()
     _render_connect_status_and_continue()
@@ -274,6 +285,56 @@ def _render_mixpanel_form():
         )
 
 
+def _render_amplitude_form():
+    st.markdown("**Amplitude** -- usage events (sharpens the churn-risk usage-trend signal).")
+    st.caption(
+        "Authenticated via an Amplitude API key + secret key (Project Settings → General). "
+        "Your credentials are used only for this request and are never stored, logged, or "
+        "written to disk. Large date ranges can take a while to export."
+    )
+    col1, col2 = st.columns(2)
+    with col1:
+        api_key = st.text_input("API key", key="amplitude_api_key_input")
+    with col2:
+        secret_key = st.text_input("Secret key", type="password", key="amplitude_secret_key_input")
+
+    default_start = date.today() - timedelta(days=90)
+    date_range = st.date_input(
+        "Date range", value=(default_start, date.today()), key="amplitude_date_range_input"
+    )
+
+    can_fetch = bool(api_key and secret_key and len(date_range) == 2)
+    if st.button("Fetch from Amplitude", disabled=not can_fetch, key="fetch_amplitude_btn"):
+        start_date, end_date_inclusive = date_range
+        end_date = end_date_inclusive + timedelta(days=1)  # Amplitude's range end is exclusive.
+        with st.spinner("Fetching events from Amplitude..."):
+            try:
+                df = fetch_amplitude_events(api_key, secret_key, start_date, end_date)
+            except IntegrationAuthError:
+                st.error("Authentication failed -- double check your Amplitude API key and secret key.")
+                return
+            except IntegrationRateLimitError:
+                st.error("Amplitude rate-limited this request. Wait a minute and try again.")
+                return
+            except IntegrationError as e:
+                st.error(f"Could not fetch data from Amplitude: {e}")
+                return
+
+        if df.empty:
+            st.warning("No events were found for this date range.")
+            return
+
+        st.session_state["connect_events_df"] = df
+        st.session_state["connect_events_source"] = "Amplitude"
+        st.rerun()
+
+    if st.session_state["connect_events_df"] is not None:
+        st.success(
+            f"✅ {len(st.session_state['connect_events_df'])} events fetched from "
+            f"{st.session_state['connect_events_source']}."
+        )
+
+
 def _render_connect_status_and_continue():
     roster_df = st.session_state["connect_roster_df"]
     events_df = st.session_state["connect_events_df"]
@@ -305,14 +366,17 @@ def _render_connect_status_and_continue():
             )
 
     if st.button("Continue to dashboard →", type="primary"):
+        roster_source = st.session_state["connect_roster_source"]
+        events_source = st.session_state["connect_events_source"]
+
         if roster_df is not None:
             final_roster = roster_df
-            source_label = "stripe_mixpanel" if events_df is not None else "stripe"
         else:
             final_roster = fetch_subscribers_from_events(
                 events_df, cancel_event_name=st.session_state.get("cancel_event_name")
             )
-            source_label = "mixpanel"
+
+        source_label = "_".join(s for s in (roster_source, events_source) if s).lower()
 
         st.session_state["clean_df"] = final_roster
         st.session_state["events_df"] = events_df
@@ -380,7 +444,9 @@ _SOURCE_LABELS = {
     "csv": "uploaded CSV",
     "stripe": "Stripe",
     "mixpanel": "Mixpanel (roster derived from events)",
+    "amplitude": "Amplitude (roster derived from events)",
     "stripe_mixpanel": "Stripe + Mixpanel",
+    "stripe_amplitude": "Stripe + Amplitude",
 }
 
 
