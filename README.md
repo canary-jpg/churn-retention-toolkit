@@ -1,12 +1,12 @@
 # 📉 Churn & Retention Analyzer
 
-A lightweight, explainable churn-risk and retention tool built for **DTC health & wellness subscription businesses** (telehealth, fitness/wellness apps, and similar). Upload a CSV export, or connect Stripe/Mixpanel/Amplitude directly, and in minutes get:
+A lightweight, explainable churn-risk and retention tool built for **DTC health & wellness subscription businesses** (telehealth, fitness/wellness apps, and similar). Sign in, upload a CSV export, or connect Stripe/Mixpanel/Amplitude directly, and in minutes get:
 
 - **Cohort retention curves** — a heatmap and blended curve showing what % of each signup cohort is still active, month by month.
 - **A churn-risk score per subscriber** — built from recency of activity, usage trend, and subscriber tenure.
 - **A ranked at-risk list with suggested reactivation actions** — exportable as CSV, ready to hand to a growth/CS team.
 
-No data pipeline, no data science team, and — if you connect a live source — no manual CSV export required to get value from it.
+No data pipeline, no data science team, and — if you connect a live source — no manual CSV export required to get value from it. The tool is multi-tenant: every visitor signs in to their own account, free to use for the demo dataset and CSV upload, with live-source connections as a paid Pro upgrade. See [Accounts & billing](#accounts--billing) below.
 
 ## Try it
 
@@ -18,6 +18,13 @@ Click **"Load demo dataset"** on first load to see it working instantly against 
 
 ```bash
 pip install -r requirements.txt
+```
+
+Sign-in is required to use the app at all (see [Accounts & billing](#accounts--billing)), so running it locally first needs secrets configured:
+
+```bash
+cp .streamlit/secrets.toml.example .streamlit/secrets.toml
+# fill in real values -- see Accounts & billing below for where each comes from
 streamlit run app.py
 ```
 
@@ -51,9 +58,47 @@ Scores ≥66 are **High** risk, 33–65 are **Medium**, below 33 are **Low**. Al
 ### Why a heuristic instead of a machine-learning model?
 At this stage, **explainability matters more than marginal accuracy**: a growth or CS team needs to trust and act on a flag, and "this user hasn't logged in for 52 days" is immediately actionable in a way a black-box probability isn't. Every flagged subscriber shows which signal triggered the flag, and the suggested action is tied directly to that signal. A learned model is the natural next step once there's real customer usage data to validate against.
 
+## Accounts & billing
+
+The app is multi-tenant: visitors sign in with their own account (Google, via Streamlit's native OIDC auth), and the tool has two tiers:
+
+| Tier | Includes |
+|---|---|
+| **Free** | Demo dataset + CSV upload, full analytics (cohort retention, churn-risk scoring, at-risk export). No credit card. |
+| **Pro** | Everything in Free, plus **connecting live sources** (Stripe/Mixpanel/Amplitude) instead of a manual CSV export. Monthly subscription via Stripe Checkout. |
+
+A signed-in Free user sees "Connect a live source" as locked on the first screen, with an "Upgrade to Pro" button in the sidebar that opens a hosted Stripe Checkout page. After checkout, an existing Pro subscriber can open "Manage billing" (also in the sidebar) to update payment details or cancel, on Stripe's own hosted Billing Portal — this tool never touches card details directly.
+
+**This introduces a second, separate use of Stripe.** The Stripe *connector* under "Connect a live source" uses a key a *visitor* types in, to read *their own* subscriber data. Billing (`billing/stripe_billing.py`) uses *our own* platform Stripe account to charge the *visitor* for Pro. These are unrelated and never share a key or module.
+
+**No webhook receiver.** Streamlit Community Cloud can't host a second, stable HTTP route for Stripe to call, so subscription status is instead synced by polling Stripe's API: right after a successful Checkout, and opportunistically if the last sync is more than ~15 minutes stale. Status can lag by a few minutes rather than updating instantly.
+
+### Setup (one-time, by whoever runs this app)
+Three external services need accounts/config of their own — see `.streamlit/secrets.toml.example` for the exact shape:
+
+1. **Google OAuth client** (for sign-in): [Google Cloud Console](https://console.cloud.google.com/) → create an OAuth 2.0 Client ID → authorized redirect URI is your app's URL + `/oauth2callback` (e.g. `https://churn-retention-toolkit.streamlit.app/oauth2callback`, or `http://localhost:8501/oauth2callback` for local dev).
+2. **Supabase project** (stores accounts + subscription status — Streamlit Community Cloud's filesystem is wiped on every redeploy, so this can't be a local file): create a project, then run in its SQL editor:
+   ```sql
+   create table users (
+     id uuid primary key default gen_random_uuid(),
+     sub text unique not null,
+     email text,
+     stripe_customer_id text,
+     plan text not null default 'free',
+     subscription_status text not null default 'none',
+     last_synced_at timestamptz,
+     created_at timestamptz not null default now()
+   );
+   ```
+3. **Your own Stripe "Pro" product**: in your Stripe dashboard (test mode first), create a Product with a recurring monthly Price; note its Price ID and your platform secret key.
+
+Add all of the above to `.streamlit/secrets.toml` locally, or the Streamlit Community Cloud app's **Secrets** settings in production.
+
+**Known dependency pin:** `Authlib` must stay at `1.3.2` (pinned in `requirements.txt`) — newer Authlib versions break Streamlit's native-auth login redirect with an opaque `'NoneType' object does not support item assignment` error, confirmed locally.
+
 ## Connecting live data sources
 
-Instead of a CSV export, you can connect a **subscriber-roster source**, a **usage-events source**, or both, from the "Connect a live source" option on the first screen:
+A **Pro-tier feature** (see above). Instead of a CSV export, you can connect a **subscriber-roster source**, a **usage-events source**, or both, from the "Connect a live source" option on the first screen:
 
 | Source | Provides | Notes |
 |---|---|---|
@@ -83,6 +128,9 @@ churn-retention-toolkit/
 │   ├── stripe_source.py          # Stripe subscriber roster
 │   ├── mixpanel_source.py        # Mixpanel usage events
 │   └── amplitude_source.py       # Amplitude usage events
+├── billing/                   # our own platform billing (also no UI dependencies)
+│   ├── db.py                    # Supabase-backed account + subscription record
+│   └── stripe_billing.py        # our own Stripe account: checkout, billing portal, status sync
 ├── data/
 │   ├── generate_synthetic_data.py  # regenerate the demo dataset
 │   ├── demo_subscribers.csv
@@ -101,3 +149,5 @@ pytest tests/
 1. Push this repo to GitHub.
 2. Go to [share.streamlit.io](https://share.streamlit.io), connect the repo, and point it at `app.py`.
 3. The demo CSVs in `data/` are committed to the repo (not gitignored) so the "Load demo dataset" button works for any visitor — Streamlit Community Cloud has no persistent storage between sessions.
+4. Complete the [Accounts & billing setup](#accounts--billing) above (Google OAuth client, Supabase project + table, Stripe product), then paste the filled-in secrets into the app's **Secrets** settings in the Streamlit Community Cloud dashboard. The app won't start without these — it shows a clear setup message instead of a crash if any are missing.
+5. Update `redirect_uri` (under `[auth]`) and `base_url` (under `[app]`) in those secrets to the app's real deployed URL once you know it.

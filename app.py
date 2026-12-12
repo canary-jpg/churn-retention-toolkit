@@ -10,7 +10,16 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
+from supabase import create_client
 
+from billing.db import get_or_create_user, update_subscription_status
+from billing.stripe_billing import (
+    create_billing_portal_session,
+    create_checkout_session,
+    get_checkout_session_customer_id,
+    sync_subscription_status,
+)
 from churn_analytics.at_risk import flag_at_risk_users
 from churn_analytics.cohorts import blended_retention_curve, compute_cohort_retention, pivot_retention_heatmap
 from churn_analytics.mapping import apply_mapping, guess_column_mapping, validate_column_mapping
@@ -29,7 +38,80 @@ from integrations.stripe_source import fetch_subscribers as fetch_stripe_subscri
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
+try:
+    APP_BASE_URL = st.secrets["app"]["base_url"]
+except (KeyError, StreamlitSecretNotFoundError):
+    APP_BASE_URL = "http://localhost:8501"
+
 st.set_page_config(page_title="Churn & Retention Analyzer", layout="wide", page_icon="📉")
+
+try:
+    _user_is_logged_in = st.user.is_logged_in
+except AttributeError:
+    st.error(
+        "Authentication isn't configured yet. Add an `[auth]` section (with a provider such as "
+        "`[auth.google]`) to this app's secrets -- see the README -- before continuing."
+    )
+    st.stop()
+
+if not _user_is_logged_in:
+    st.header("📉 Churn & Retention Analyzer")
+    st.write("Sign in to continue -- your subscriber data stays in your session and is never stored.")
+    st.login("google")
+    st.stop()
+
+
+@st.cache_resource
+def _get_supabase_client():
+    try:
+        return create_client(st.secrets["supabase"]["url"], st.secrets["supabase"]["key"])
+    except (KeyError, StreamlitSecretNotFoundError):
+        st.error(
+            "Supabase isn't configured yet. Add a `[supabase]` section with `url` and `key` to "
+            "this app's secrets -- see the README -- before continuing."
+        )
+        st.stop()
+
+
+if "account" not in st.session_state:
+    st.session_state["account"] = get_or_create_user(_get_supabase_client(), sub=st.user.sub, email=st.user.email)
+
+
+def _sync_billing_status():
+    account = st.session_state["account"]
+    client = _get_supabase_client()
+
+    checkout_session_id = st.query_params.get("session_id")
+    if st.query_params.get("checkout") == "success" and checkout_session_id:
+        secret_key = st.secrets["stripe_billing"]["secret_key"]
+        customer_id = get_checkout_session_customer_id(secret_key, checkout_session_id)
+        result = sync_subscription_status(secret_key, customer_id)
+        st.session_state["account"] = update_subscription_status(
+            client,
+            sub=st.user.sub,
+            stripe_customer_id=customer_id,
+            last_synced_at=pd.Timestamp.now("UTC").isoformat(),
+            **result,
+        )
+        st.query_params.clear()
+        st.success("You're on Pro! 🎉")
+        return
+
+    customer_id = account.get("stripe_customer_id")
+    if not customer_id:
+        return
+
+    last_synced = account.get("last_synced_at")
+    is_stale = last_synced is None or (pd.Timestamp.now("UTC") - pd.Timestamp(last_synced) > pd.Timedelta(minutes=15))
+    if is_stale:
+        secret_key = st.secrets["stripe_billing"]["secret_key"]
+        result = sync_subscription_status(secret_key, customer_id)
+        st.session_state["account"] = update_subscription_status(
+            client, sub=st.user.sub, last_synced_at=pd.Timestamp.now("UTC").isoformat(), **result
+        )
+
+
+_sync_billing_status()
 
 for key, default in [
     ("raw_df", None),
@@ -61,12 +143,43 @@ def _cached_risk_scores(df, events_df):
 
 
 def render_sidebar():
+    account = st.session_state["account"]
+    is_pro = account.get("plan") == "pro"
+
     st.sidebar.title("📉 Churn & Retention Analyzer")
     st.sidebar.caption(
         "Built for DTC health & wellness subscription businesses -- "
         "upload a CSV or connect Stripe, and get cohort retention and a ranked "
         "at-risk list in minutes."
     )
+
+    st.sidebar.markdown(f"Signed in as **{st.user.email}** &nbsp; {'🟢 Pro' if is_pro else '⚪ Free'}")
+
+    if is_pro:
+        if st.sidebar.button("💳 Manage billing"):
+            st.session_state["billing_portal_url"] = create_billing_portal_session(
+                st.secrets["stripe_billing"]["secret_key"], account["stripe_customer_id"], return_url=APP_BASE_URL
+            )
+            st.rerun()
+        if st.session_state.get("billing_portal_url"):
+            st.sidebar.link_button("Open billing portal →", st.session_state["billing_portal_url"])
+    else:
+        if st.sidebar.button("⭐ Upgrade to Pro"):
+            st.session_state["checkout_url"] = create_checkout_session(
+                secret_key=st.secrets["stripe_billing"]["secret_key"],
+                price_id=st.secrets["stripe_billing"]["pro_price_id"],
+                customer_email=st.user.email,
+                client_reference_id=st.user.sub,
+                success_url=f"{APP_BASE_URL}/?checkout=success&session_id={{CHECKOUT_SESSION_ID}}",
+                cancel_url=f"{APP_BASE_URL}/?checkout=cancel",
+            )
+            st.rerun()
+        if st.session_state.get("checkout_url"):
+            st.sidebar.link_button("Continue to Stripe Checkout →", st.session_state["checkout_url"])
+
+    if st.sidebar.button("🚪 Log out"):
+        st.logout()
+
     with st.sidebar.expander("How is churn risk calculated?"):
         st.markdown(
             """
@@ -95,6 +208,8 @@ verify and act on.
         st.session_state["connect_events_source"] = None
         st.session_state["cancel_event_name"] = None
         st.session_state["identity_overlap"] = None
+        st.session_state.pop("checkout_url", None)
+        st.session_state.pop("billing_portal_url", None)
         for widget_key in (
             "stripe_api_key_input",
             "mixpanel_username_input",
@@ -118,12 +233,18 @@ def render_upload():
         "export, or connect a live data source directly."
     )
 
-    source = st.radio(
-        "Data source",
-        ["✨ Demo dataset", "📄 Upload CSV", "🔌 Connect a live source"],
-        horizontal=True,
-        label_visibility="collapsed",
-    )
+    is_pro = st.session_state["account"].get("plan") == "pro"
+    options = ["✨ Demo dataset", "📄 Upload CSV"]
+    if is_pro:
+        options.append("🔌 Connect a live source")
+
+    source = st.radio("Data source", options, horizontal=True, label_visibility="collapsed")
+
+    if not is_pro:
+        st.caption(
+            "🔒 **Connect a live source** (Stripe, Mixpanel, Amplitude) is a Pro feature -- "
+            "upgrade from the sidebar to unlock it."
+        )
 
     if source == "✨ Demo dataset":
         if st.button("Load demo dataset (DTC wellness app)", type="primary"):
