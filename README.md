@@ -89,10 +89,19 @@ Three external services need accounts/config of their own — see `.streamlit/se
      last_synced_at timestamptz,
      created_at timestamptz not null default now()
    );
-   ```
-3. **Your own Stripe "Pro" product**: in your Stripe dashboard (test mode first), create a Product with a recurring monthly Price; note its Price ID and your platform secret key.
 
-Add all of the above to `.streamlit/secrets.toml` locally, or the Streamlit Community Cloud app's **Secrets** settings in production.
+   -- The app connects with the anon/publishable key, so it needs explicit
+   -- grants, and this table's data is only ever touched by our own
+   -- server-side app code (the key never reaches a browser), so it's safe
+   -- to turn off row-level security rather than write policies for it:
+   grant select, insert, update on public.users to anon;
+   alter table public.users disable row level security;
+   ```
+3. **Your own Stripe "Pro" product**: in your Stripe dashboard (test mode first), create a Product with a recurring monthly Price; note its Price ID (starts with `price_`, not the Product ID which starts with `prod_`) and your platform secret key.
+
+Add all of the above to `.streamlit/secrets.toml` locally, or the Streamlit Community Cloud app's **Secrets** settings in production. In production, `redirect_uri` and `base_url` must point at the deployed URL (not `localhost`), and that same URL + `/oauth2callback` must also be added as an authorized redirect URI on the Google OAuth client.
+
+4. **Terms of Service and Privacy Policy**: [TERMS.md](TERMS.md) and [PRIVACY.md](PRIVACY.md) are drafted and linked from the app's sidebar, but have `[bracketed]` placeholders (business name, contact email, governing law/jurisdiction) to fill in before accepting real payments — Stripe requires live-mode merchants to link both.
 
 **Known dependency pin:** `Authlib` must stay at `1.3.2` (pinned in `requirements.txt`) — newer Authlib versions break Streamlit's native-auth login redirect with an opaque `'NoneType' object does not support item assignment` error, confirmed locally.
 

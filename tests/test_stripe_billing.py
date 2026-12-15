@@ -1,6 +1,8 @@
+import pytest
 import responses
 
 from billing.stripe_billing import (
+    BillingError,
     create_billing_portal_session,
     create_checkout_session,
     get_checkout_session_customer_id,
@@ -120,3 +122,32 @@ def test_sync_subscription_status_no_subscription_maps_to_free_none():
     result = sync_subscription_status(secret_key="sk_test_fake", stripe_customer_id="cus_123")
 
     assert result == {"plan": "free", "subscription_status": "none"}
+
+
+@responses.activate
+def test_create_checkout_session_wraps_stripe_error():
+    responses.add(
+        responses.POST, CHECKOUT_URL,
+        json={"error": {"type": "invalid_request_error", "message": "No such price: 'bad_price'"}}, status=400,
+    )
+
+    with pytest.raises(BillingError):
+        create_checkout_session(
+            secret_key="sk_test_fake",
+            price_id="bad_price",
+            customer_email="hazel@example.com",
+            client_reference_id="user-abc",
+            success_url="https://example.com/?checkout=success",
+            cancel_url="https://example.com/?checkout=cancel",
+        )
+
+
+@responses.activate
+def test_sync_subscription_status_wraps_stripe_error():
+    responses.add(
+        responses.GET, SUBSCRIPTIONS_URL,
+        json={"error": {"type": "authentication_error", "message": "Invalid API Key provided"}}, status=401,
+    )
+
+    with pytest.raises(BillingError):
+        sync_subscription_status(secret_key="sk_test_bad", stripe_customer_id="cus_123")

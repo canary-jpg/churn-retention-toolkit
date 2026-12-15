@@ -15,6 +15,7 @@ from supabase import create_client
 
 from billing.db import get_or_create_user, update_subscription_status
 from billing.stripe_billing import (
+    BillingError,
     create_billing_portal_session,
     create_checkout_session,
     get_checkout_session_customer_id,
@@ -77,15 +78,36 @@ if "account" not in st.session_state:
     st.session_state["account"] = get_or_create_user(_get_supabase_client(), sub=st.user.sub, email=st.user.email)
 
 
+def _get_stripe_billing_secrets():
+    """Returns (secret_key, price_id) from secrets, or (None, None) if not
+    configured yet. Stripe billing secrets are deliberately not guarded at
+    startup (unlike auth/Supabase) since they're only needed lazily -- a
+    deployment missing them should still work for Free-tier use.
+    """
+    try:
+        return st.secrets["stripe_billing"]["secret_key"], st.secrets["stripe_billing"]["pro_price_id"]
+    except (KeyError, StreamlitSecretNotFoundError):
+        return None, None
+
+
 def _sync_billing_status():
     account = st.session_state["account"]
     client = _get_supabase_client()
 
     checkout_session_id = st.query_params.get("session_id")
     if st.query_params.get("checkout") == "success" and checkout_session_id:
-        secret_key = st.secrets["stripe_billing"]["secret_key"]
-        customer_id = get_checkout_session_customer_id(secret_key, checkout_session_id)
-        result = sync_subscription_status(secret_key, customer_id)
+        secret_key, _ = _get_stripe_billing_secrets()
+        if secret_key is None:
+            st.error("Stripe billing isn't configured yet -- see the README's 'Accounts & billing' section.")
+            st.query_params.clear()
+            return
+        try:
+            customer_id = get_checkout_session_customer_id(secret_key, checkout_session_id)
+            result = sync_subscription_status(secret_key, customer_id)
+        except BillingError as e:
+            st.error(f"Couldn't confirm your subscription with Stripe: {e}")
+            st.query_params.clear()
+            return
         st.session_state["account"] = update_subscription_status(
             client,
             sub=st.user.sub,
@@ -104,8 +126,13 @@ def _sync_billing_status():
     last_synced = account.get("last_synced_at")
     is_stale = last_synced is None or (pd.Timestamp.now("UTC") - pd.Timestamp(last_synced) > pd.Timedelta(minutes=15))
     if is_stale:
-        secret_key = st.secrets["stripe_billing"]["secret_key"]
-        result = sync_subscription_status(secret_key, customer_id)
+        secret_key, _ = _get_stripe_billing_secrets()
+        if secret_key is None:
+            return
+        try:
+            result = sync_subscription_status(secret_key, customer_id)
+        except BillingError:
+            return
         st.session_state["account"] = update_subscription_status(
             client, sub=st.user.sub, last_synced_at=pd.Timestamp.now("UTC").isoformat(), **result
         )
@@ -157,23 +184,37 @@ def render_sidebar():
 
     if is_pro:
         if st.sidebar.button("💳 Manage billing"):
-            st.session_state["billing_portal_url"] = create_billing_portal_session(
-                st.secrets["stripe_billing"]["secret_key"], account["stripe_customer_id"], return_url=APP_BASE_URL
-            )
-            st.rerun()
+            secret_key, _ = _get_stripe_billing_secrets()
+            if secret_key is None:
+                st.sidebar.error("Stripe billing isn't configured yet -- see the README.")
+            else:
+                try:
+                    st.session_state["billing_portal_url"] = create_billing_portal_session(
+                        secret_key, account["stripe_customer_id"], return_url=APP_BASE_URL
+                    )
+                    st.rerun()
+                except BillingError as e:
+                    st.sidebar.error(f"Couldn't open the billing portal: {e}")
         if st.session_state.get("billing_portal_url"):
             st.sidebar.link_button("Open billing portal →", st.session_state["billing_portal_url"])
     else:
         if st.sidebar.button("⭐ Upgrade to Pro"):
-            st.session_state["checkout_url"] = create_checkout_session(
-                secret_key=st.secrets["stripe_billing"]["secret_key"],
-                price_id=st.secrets["stripe_billing"]["pro_price_id"],
-                customer_email=st.user.email,
-                client_reference_id=st.user.sub,
-                success_url=f"{APP_BASE_URL}/?checkout=success&session_id={{CHECKOUT_SESSION_ID}}",
-                cancel_url=f"{APP_BASE_URL}/?checkout=cancel",
-            )
-            st.rerun()
+            secret_key, price_id = _get_stripe_billing_secrets()
+            if secret_key is None:
+                st.sidebar.error("Stripe billing isn't configured yet -- see the README.")
+            else:
+                try:
+                    st.session_state["checkout_url"] = create_checkout_session(
+                        secret_key=secret_key,
+                        price_id=price_id,
+                        customer_email=st.user.email,
+                        client_reference_id=st.user.sub,
+                        success_url=f"{APP_BASE_URL}/?checkout=success&session_id={{CHECKOUT_SESSION_ID}}",
+                        cancel_url=f"{APP_BASE_URL}/?checkout=cancel",
+                    )
+                    st.rerun()
+                except BillingError as e:
+                    st.sidebar.error(f"Couldn't start checkout: {e}")
         if st.session_state.get("checkout_url"):
             st.sidebar.link_button("Continue to Stripe Checkout →", st.session_state["checkout_url"])
 
@@ -224,6 +265,11 @@ verify and act on.
         ):
             st.session_state.pop(widget_key, None)
         st.rerun()
+
+    st.sidebar.caption(
+        "[Terms](https://github.com/canary-jpg/churn-retention-toolkit/blob/main/TERMS.md) · "
+        "[Privacy](https://github.com/canary-jpg/churn-retention-toolkit/blob/main/PRIVACY.md)"
+    )
 
 
 def render_upload():
