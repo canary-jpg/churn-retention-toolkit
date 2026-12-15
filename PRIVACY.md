@@ -1,9 +1,9 @@
 # Privacy Policy
 
-**Last updated: [date]**
+**Last updated: December 14, 2026**
 
 This Privacy Policy explains what data the Churn & Retention Analyzer (the
-"Service") collects and how it's used. We're [your name or business name]
+"Service") collects and how it's used. We're Churn & Retention Analyzer
 ("we", "us").
 
 ## What we collect and store
@@ -46,7 +46,7 @@ We don't use tracking or advertising cookies.
 
 We keep your account record (email, Google ID, subscription status) for as
 long as your account exists. To delete your account and its data, contact
-us at [your support email] and we'll remove it.
+us at hazel90.hd@gmail.com and we'll remove it.
 
 ## Your choices
 
@@ -61,4 +61,4 @@ at the top when we do.
 
 ## Contact
 
-Questions about this policy? Contact us at [your support email].
+Questions about this policy? Contact us at hazel90.hd@gmail.com.

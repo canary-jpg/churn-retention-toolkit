@@ -1,9 +1,9 @@
 # Terms of Service
 
-**Last updated: [date]**
+**Last updated: December 14, 2026**
 
 These Terms of Service ("Terms") govern your use of the Churn & Retention
-Analyzer (the "Service"), operated by [your name or business name] ("we",
+Analyzer (the "Service"), operated by Churn & Retention Analyzer ("we",
 "us"). By creating an account or using the Service, you agree to these
 Terms.
 
@@ -30,7 +30,7 @@ violates these Terms or is used for unlawful purposes.
   future renewals; you keep Pro access through the end of the period you've
   already paid for.
 - Fees are non-refundable except where required by law. If you believe
-  you've been charged in error, contact us at [your support email] and
+  you've been charged in error, contact us at hazel90.hd@gmail.com and
   we'll look into it.
 - We may change pricing for future billing periods with reasonable notice.
 
@@ -64,9 +64,9 @@ after an update means you accept the revised Terms.
 
 ## 8. Governing law
 
-These Terms are governed by the laws of [your state/country], without
+These Terms are governed by the laws of the State of New York, USA, without
 regard to conflict-of-laws principles.
 
 ## 9. Contact
 
-Questions about these Terms? Contact us at [your support email].
+Questions about these Terms? Contact us at hazel90.hd@gmail.com.
